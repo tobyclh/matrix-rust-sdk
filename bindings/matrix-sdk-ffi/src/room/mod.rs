@@ -424,6 +424,38 @@ impl Room {
         Ok(self.inner.latest_encryption_state().await?)
     }
 
+    /// Observe unread reply counts already computed by the thread event cache.
+    pub async fn subscribe_to_thread_unread_count(
+        &self,
+        thread_id: String,
+        listener: Box<dyn ThreadUnreadCountListener>,
+    ) -> Result<Arc<TaskHandle>, ClientError> {
+        let thread_id = EventId::parse(thread_id)?;
+        let client = self.inner.client();
+        let cache = client.event_cache().context("Event cache is unavailable")?;
+        // A footer can come from a server-bundled summary even when the thread
+        // has no local reply history. Don't create an empty local summary for it.
+        if cache.thread_info(self.inner.room_id(), &thread_id).await?.is_none() {
+            return Ok(Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
+                listener.on_update(0);
+            }))));
+        }
+        let (thread, cache_handles) = cache.thread(self.inner.room_id(), &thread_id).await?;
+        let mut subscriber = thread.subscribe_to_thread_info().await?;
+        Ok(Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
+            let _cache_handles = cache_handles;
+            let mut count = subscriber.next_now().await.read_receipts.num_unread;
+            listener.on_update(count);
+            while let Some(info) = subscriber.next().await {
+                let next_count = info.read_receipts.num_unread;
+                if next_count != count {
+                    count = next_count;
+                    listener.on_update(count);
+                }
+            }
+        }))))
+    }
+
     pub async fn members(&self) -> Result<Arc<RoomMembersIterator>, ClientError> {
         Ok(Arc::new(RoomMembersIterator::new(self.inner.members(RoomMemberships::empty()).await?)))
     }
@@ -1828,6 +1860,11 @@ pub trait CallDeclineListener: SyncOutsideWasm + SendOutsideWasm {
     fn call(&self, decliner_user_id: String);
 }
 
+#[matrix_sdk_ffi_macros::export(callback_interface)]
+pub trait ThreadUnreadCountListener: SyncOutsideWasm + SendOutsideWasm {
+    fn on_update(&self, count: u64);
+}
+
 impl From<matrix_sdk::room::knock_requests::KnockRequest> for KnockRequest {
     fn from(request: matrix_sdk::room::knock_requests::KnockRequest) -> Self {
         Self {
@@ -2587,6 +2624,95 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn thread_unread_count_updates_after_reading_replies() {
+        use ruma::events::receipt::ReceiptType as RumaReceiptType;
+        use tokio::sync::mpsc;
+
+        struct Listener(mpsc::UnboundedSender<u64>);
+        impl ThreadUnreadCountListener for Listener {
+            fn on_update(&self, count: u64) {
+                let _ = self.0.send(count);
+            }
+        }
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!test:example.com");
+        let root = event_id!("$root");
+        let events = EventFactory::new().room(room_id).sender(user_id!("@bob:example.com"));
+        let user_id = client.user_id().unwrap();
+        let room = Room::new(server.sync_joined_room(&client, room_id).await, None);
+        let (_, _cache_handles) =
+            client.event_cache().unwrap().thread(room_id, root).await.unwrap();
+        let (sender, mut counts) = mpsc::unbounded_channel();
+        let subscription = room
+            .subscribe_to_thread_unread_count(root.to_string(), Box::new(Listener(sender)))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), counts.recv()).await.unwrap(),
+            Some(0)
+        );
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(events.text_msg("Root").event_id(root))
+                    .add_timeline_bulk(
+                        [
+                            event_id!("$one"),
+                            event_id!("$two"),
+                            event_id!("$three"),
+                            event_id!("$four"),
+                        ]
+                        .map(|id| {
+                            events.text_msg("Reply").event_id(id).in_thread(root, root).into_raw()
+                        }),
+                    )
+                    .add_receipt(
+                        events
+                            .read_receipts()
+                            .add(
+                                event_id!("$two"),
+                                user_id,
+                                RumaReceiptType::ReadPrivate,
+                                RumaReceiptThread::Thread(root.to_owned()),
+                            )
+                            .into_event(),
+                    ),
+            )
+            .await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), counts.recv()).await.unwrap(),
+            Some(2)
+        );
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_receipt(
+                    events
+                        .read_receipts()
+                        .add(
+                            event_id!("$four"),
+                            user_id,
+                            RumaReceiptType::ReadPrivate,
+                            RumaReceiptThread::Thread(root.to_owned()),
+                        )
+                        .into_event(),
+                ),
+            )
+            .await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), counts.recv()).await.unwrap(),
+            Some(0)
+        );
+        subscription.cancel();
+    }
 
     #[tokio::test]
     async fn opens_latest_thread_only_while_its_reply_is_unread() {
