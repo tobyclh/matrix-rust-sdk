@@ -380,6 +380,46 @@ impl Room {
         self.inner.latest_event().await.into()
     }
 
+    /// The thread to open when the room's latest message is an unread reply.
+    /// Uses the synced event cache and local receipts without fetching history.
+    pub async fn latest_unread_thread(&self) -> Result<Option<String>, ClientError> {
+        use matrix_sdk_base::latest_event::LatestEventValue::Remote;
+        use ruma::events::receipt::ReceiptType as RumaReceiptType;
+
+        let Remote(latest) = (**self.inner).latest_event() else { return Ok(None) };
+        let Some(event_id) = latest.event_id() else { return Ok(None) };
+        let client = self.inner.client();
+        let Some(user_id) = client.user_id() else { return Ok(None) };
+        let Ok(event) = latest.raw().deserialize() else { return Ok(None) };
+        if event.sender() == user_id {
+            return Ok(None);
+        }
+        let Some(thread_id) = TimelineEvent(Box::new(event)).thread_root_event_id() else {
+            return Ok(None);
+        };
+        let thread_event_id = EventId::parse(&thread_id)?;
+        let Some(cache) = client.event_cache() else { return Ok(None) };
+        let Some(info) = cache.thread_info(self.inner.room_id(), &thread_event_id).await? else {
+            return Ok(None);
+        };
+        if info.latest_event.as_deref() != Some(event_id) || info.read_receipts.num_unread == 0 {
+            return Ok(None);
+        }
+        for receipt_type in [RumaReceiptType::Read, RumaReceiptType::ReadPrivate] {
+            for scope in [
+                RumaReceiptThread::Thread(thread_event_id.clone()),
+                RumaReceiptThread::Unthreaded,
+            ] {
+                let receipt =
+                    self.inner.load_user_receipt(receipt_type.clone(), &scope, user_id).await?;
+                if receipt.is_some_and(|(read_id, _)| &*read_id == event_id) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(thread_id))
+    }
+
     pub async fn latest_encryption_state(&self) -> Result<EncryptionState, ClientError> {
         Ok(self.inner.latest_encryption_state().await?)
     }
@@ -2539,10 +2579,68 @@ pub fn sc_event_not_redacted_filter(event: &AnySyncTimelineEvent) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use matrix_sdk::{ruma::room_id, test_utils::mocks::MatrixMockServer};
+    use matrix_sdk::{
+        ruma::{event_id, room_id, user_id},
+        test_utils::mocks::MatrixMockServer,
+    };
+    use matrix_sdk_test::{JoinedRoomBuilder, event_factory::EventFactory};
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn opens_latest_thread_only_while_its_reply_is_unread() {
+        use ruma::events::receipt::ReceiptType as RumaReceiptType;
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!test:example.com");
+        let root = event_id!("$root");
+        let reply = event_id!("$reply");
+        let events = EventFactory::new().room(room_id).sender(user_id!("@bob:example.com"));
+        let sdk_room = server.sync_joined_room(&client, room_id).await;
+        client.latest_events().await.unwrap().listen_to_room(room_id).await.unwrap();
+        let ffi_room = Room::new(sdk_room, None);
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(events.text_msg("Root").event_id(root))
+                    .add_timeline_event(events.text_msg("Reply").event_id(reply).in_thread(root, root)),
+            )
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if ffi_room.latest_unread_thread().await.unwrap().as_deref() == Some(root.as_str()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the synced unread reply should open its thread");
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_receipt(
+                    events
+                        .read_receipts()
+                        .add(
+                            reply,
+                            client.user_id().unwrap(),
+                            RumaReceiptType::ReadPrivate,
+                            RumaReceiptThread::Thread(root.to_owned()),
+                        )
+                        .into_event(),
+                ),
+            )
+            .await;
+
+        assert_eq!(ffi_room.latest_unread_thread().await.unwrap(), None);
+    }
 
     /// Dropping an FFI [`Room`] on a non-tokio thread must not panic.
     ///
