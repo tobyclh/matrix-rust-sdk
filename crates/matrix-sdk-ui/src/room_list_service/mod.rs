@@ -110,12 +110,8 @@ const DEFAULT_REQUIRED_STATE: &[(StateEventType, &str)] = &[
     (StateEventType::RoomRetention, ""),
     // Required for the image packs of the current room and of its spaces.
     (StateEventType::RoomImagePack, "*"),
+    (StateEventType::RoomPinnedEvents, ""),
 ];
-
-/// The default `required_state` constant value for sliding sync room
-/// subscriptions that must be added to `DEFAULT_REQUIRED_STATE`.
-const DEFAULT_ROOM_SUBSCRIPTION_EXTRA_REQUIRED_STATE: &[(StateEventType, &str)] =
-    &[(StateEventType::RoomPinnedEvents, "")];
 
 /// The default Sliding Sync connection ID for the room list service.
 pub(crate) const DEFAULT_CONNECTION_ID: &str = "room-list";
@@ -568,11 +564,6 @@ fn room_subscription_settings() -> http::request::RoomSubscription {
         required_state: DEFAULT_REQUIRED_STATE.iter().map(|(state_event, value)| {
             (state_event.clone(), (*value).to_owned())
         })
-        .chain(
-            DEFAULT_ROOM_SUBSCRIPTION_EXTRA_REQUIRED_STATE.iter().map(|(state_event, value)| {
-                (state_event.clone(), (*value).to_owned())
-            })
-        )
         .collect(),
         timeline_limit: UInt::from(DEFAULT_ROOM_SUBSCRIPTION_TIMELINE_LIMIT),
     })
