@@ -510,9 +510,10 @@ where
 
     let mut receipt = None;
 
-    for (event, event_id) in linked_chunk.revents().filter_map(|(_pos, event)| {
-        event_filter.filter(event).then_some((event, event.event_id()?))
-    }) {
+    // A room-wide receipt can point at a reply hidden from the main timeline.
+    // Its position still matters. Only infer implicit receipts from visible events.
+    for (_, event) in linked_chunk.revents() {
+        let Some(event_id) = event.event_id() else { continue };
         if receipt.is_none() {
             // Try to see if the latest active receipt is still the most recent
             // receipt.
@@ -524,7 +525,7 @@ where
             }
             // Try to find an implicit read receipt (i.e. an event sent by the
             // current user).
-            else if event.sender().as_deref() == Some(user_id) {
+            else if event_filter.filter(event) && event.sender().as_deref() == Some(user_id) {
                 trace!(implicit = %event_id, "found an implicit receipt; stopping search");
                 receipt = Some(event_id.to_owned());
             }
@@ -653,9 +654,11 @@ pub(crate) async fn compute_unread_counts<T>(
         read_receipts.find_and_process_events(
             &event_id,
             user_id,
-            linked_chunk
-                .revents()
-                .filter_map(|(_pos, event)| event_filter.filter(event).then_some(event)),
+            linked_chunk.revents().filter_map(|(_, event)| {
+                // Include the receipt boundary even when its row is filtered out.
+                (event.event_id() == Some(event_id.as_ref()) || event_filter.filter(event))
+                    .then_some(event)
+            }),
         );
 
         // SC
@@ -828,12 +831,11 @@ fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool 
         return false;
     };
 
+    // Poll closures update the existing poll card and have no separate row to read.
     match event_type {
         MessageLikeEventType::Message
         | MessageLikeEventType::PollStart
         | MessageLikeEventType::UnstablePollStart
-        | MessageLikeEventType::PollEnd
-        | MessageLikeEventType::UnstablePollEnd
         | MessageLikeEventType::RoomEncrypted
         | MessageLikeEventType::RoomMessage
         | MessageLikeEventType::Sticker => {}
@@ -993,6 +995,61 @@ mod tests {
         assert!(stop_on_event_ids(HashSet::from([owned_event_id!("$3")]))(&outcome).is_continue());
         // No targets at all → never stops on content.
         assert!(stop_on_event_ids(HashSet::new())(&outcome).is_continue());
+    }
+
+    #[test]
+    fn poll_closure_does_not_create_an_unread_row() {
+        let f = EventFactory::new().sender(User::Alice);
+        let me = user_id!("@bob:example.org");
+        let poll = f.poll_start("Question", "Question", vec!["Yes", "No"]).into_raw_sync();
+        assert!(marks_as_unread(&poll, me));
+        let end = f.poll_end("Closed", event_id!("$poll")).into_raw_sync();
+        assert!(!marks_as_unread(&end, me));
+    }
+
+    #[tokio::test]
+    async fn unthreaded_receipt_on_hidden_reply_advances_room_boundary() {
+        let room_id = room_id!("!room:example.org");
+        let me = user_id!("@bob:example.org");
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
+        let mut events = EventLinkedChunk::new();
+        events.push_events(vec![
+            f.text_msg("Root").event_id(event_id!("$root")).into_event(),
+            f.text_msg("Reply")
+                .event_id(event_id!("$reply"))
+                .in_thread(event_id!("$root"), event_id!("$root"))
+                .into_event(),
+        ]);
+        let store = MemoryStore::new();
+        let filter = RoomReadReceiptEventFilter {
+            room_id,
+            with_threading_support: true,
+            state_store: &store,
+        };
+        let mut counts = ReadReceipts::default();
+        for (scope, expected) in
+            [(ReceiptThread::Thread(owned_event_id!("$root")), 1), (ReceiptThread::Unthreaded, 0)]
+        {
+            let receipt = f
+                .read_receipts()
+                .add(event_id!("$reply"), me, ReceiptType::Read, scope)
+                .into_content();
+            super::compute_unread_counts(me, Some(&receipt), &events, &filter, &mut counts, None)
+                .await;
+            assert_eq!(counts.num_unread, expected);
+        }
+        assert!(counts.pending.is_empty());
+        // A later message remains unread even if we reply in the hidden thread.
+        events.push_events(vec![
+            f.text_msg("Later").event_id(event_id!("$later")).into_event(),
+            f.text_msg("My reply")
+                .sender(me)
+                .event_id(event_id!("$mine"))
+                .in_thread(event_id!("$root"), event_id!("$reply"))
+                .into_event(),
+        ]);
+        super::compute_unread_counts(me, None, &events, &filter, &mut counts, None).await;
+        assert_eq!(counts.num_unread, 1);
     }
 
     #[test]
