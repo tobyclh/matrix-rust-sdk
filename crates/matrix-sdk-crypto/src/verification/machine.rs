@@ -20,7 +20,9 @@ use ruma::{
     SecondsSinceUnixEpoch, TransactionId, UInt, UserId,
     events::{
         AnyToDeviceEvent, AnyToDeviceEventContent, ToDeviceEvent,
-        key::verification::VerificationMethod,
+        key::verification::{
+            VerificationMethod, request::ToDeviceKeyVerificationRequestEventContent,
+        },
     },
     serde::Raw,
     uint,
@@ -31,7 +33,7 @@ use tracing::{Span, debug, info, instrument, trace, warn};
 use super::{
     FlowId, Verification, VerificationResult, VerificationStore,
     cache::{RequestInfo, VerificationCache},
-    event_enums::{AnyEvent, AnyVerificationContent, OutgoingContent},
+    event_enums::{AnyEvent, AnyVerificationContent, OutgoingContent, RequestContent},
     requests::VerificationRequest,
     sas::Sas,
 };
@@ -48,6 +50,9 @@ use crate::{
 pub struct VerificationMachine {
     pub(crate) store: VerificationStore,
     verifications: VerificationCache,
+    // Only the latest self-verification can be active. Keep the original validated
+    // content while the sync client fetches the new device, never arbitrary events.
+    pending_self: Arc<StdRwLock<Option<ToDeviceKeyVerificationRequestEventContent>>>,
     requests: Arc<StdRwLock<HashMap<OwnedUserId, HashMap<String, VerificationRequest>>>>,
 }
 
@@ -60,6 +65,7 @@ impl VerificationMachine {
         Self {
             store: VerificationStore { account, private_identity: identity, inner: store },
             verifications: VerificationCache::new(),
+            pending_self: Default::default(),
             requests: Default::default(),
         }
     }
@@ -216,6 +222,46 @@ impl VerificationMachine {
         self.verifications.get_sas(user_id, flow_id)
     }
 
+    pub(crate) fn pending_self_device(&self, flow_id: &TransactionId) -> Option<OwnedDeviceId> {
+        self.pending_self
+            .read()
+            .as_ref()
+            .filter(|r| r.transaction_id == flow_id && Self::is_timestamp_valid(r.timestamp))
+            .map(|r| r.from_device.clone())
+    }
+
+    pub(crate) async fn retry_self_request(
+        &self,
+        flow_id: &TransactionId,
+    ) -> Result<bool, CryptoStoreError> {
+        let Some(device_id) = self.pending_self_device(flow_id) else { return Ok(false) };
+        let user = self.own_user_id();
+        let device = self.store.get_device(user, &device_id).await?;
+        // A cancellation, replacement, or another retry can win during the lookup.
+        // Serialize insertion with cancellation, without holding a lock across an await.
+        let mut pending = self.pending_self.write();
+        let Some(content) =
+            pending.take_if(|r| r.transaction_id == flow_id && r.from_device == device_id)
+        else {
+            return Ok(false);
+        };
+        let Some(device) = device else { return Ok(false) };
+        if !Self::is_timestamp_valid(content.timestamp)
+            || self.get_request(user, flow_id.as_str()).is_some()
+        {
+            return Ok(false);
+        }
+        self.insert_request(VerificationRequest::from_request(
+            self.verifications.clone(),
+            self.store.clone(),
+            user,
+            FlowId::ToDevice(content.transaction_id.clone()),
+            &RequestContent::ToDevice(&content),
+            device,
+        ));
+        Ok(true)
+    }
+
     fn is_timestamp_valid(timestamp: MilliSecondsSinceUnixEpoch) -> bool {
         // The event should be ignored if the event is older than 10 minutes
         let old_timestamp_threshold: UInt = uint!(600);
@@ -249,6 +295,7 @@ impl VerificationMachine {
     }
 
     pub fn garbage_collect(&self) -> Vec<Raw<AnyToDeviceEvent>> {
+        self.pending_self.write().take_if(|r| !Self::is_timestamp_valid(r.timestamp));
         let mut events = vec![];
 
         let mut requests: Vec<OutgoingVerificationRequest> = {
@@ -343,6 +390,15 @@ impl VerificationMachine {
         };
 
         let Some(content) = event.verification_content() else { return Ok(()) };
+        if event.sender() == self.own_user_id()
+            && let FlowId::ToDevice(id) = &flow_id
+            && matches!(
+                &content,
+                AnyVerificationContent::Cancel(_) | AnyVerificationContent::Ready(_)
+            )
+        {
+            self.pending_self.write().take_if(|r| r.transaction_id == *id);
+        }
         match &content {
             AnyVerificationContent::Request(r) => {
                 info!(
@@ -389,9 +445,21 @@ impl VerificationMachine {
                     return Ok(());
                 }
 
-                let Some(device_data) =
-                    self.store.get_device(event.sender(), r.from_device()).await?
-                else {
+                let device_data = self.store.get_device(event.sender(), r.from_device()).await?;
+                if let RequestContent::ToDevice(content) = r
+                    && event.sender() == self.own_user_id()
+                {
+                    let mut pending = self.pending_self.write();
+                    if self.get_request(event.sender(), flow_id.as_str()).is_some() {
+                        return Ok(());
+                    }
+                    *pending = device_data.is_none().then(|| (*content).clone());
+                    if pending.is_some() {
+                        debug!("Deferring self-verification until the requesting device is known");
+                        return Ok(());
+                    }
+                }
+                let Some(device_data) = device_data else {
                     warn!(
                         "Could not retrieve the device data for the incoming verification request, \
                          ignoring it"
@@ -577,6 +645,12 @@ mod tests {
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
         MilliSecondsSinceUnixEpoch, TransactionId, UserId, event_id,
+        events::ToDeviceEvent,
+        events::key::verification::{
+            VerificationMethod,
+            cancel::{CancelCode, ToDeviceKeyVerificationCancelEventContent},
+            request::ToDeviceKeyVerificationRequestEventContent,
+        },
         events::{
             AnyMessageLikeEvent,
             room::message::{MessageType, RoomMessageEventContent},
@@ -587,9 +661,11 @@ mod tests {
 
     use super::{Sas, VerificationMachine};
     use crate::{
-        Account, VerificationRequest,
+        Account, DeviceData, VerificationRequest,
         olm::PrivateCrossSigningIdentity,
+        store::types::Changes,
         store::{CryptoStoreWrapper, MemoryStore},
+        types::events::ToDeviceEvents,
         verification::{
             FlowId, VerificationStore,
             cache::VerificationCache,
@@ -607,10 +683,83 @@ mod tests {
         let machine = VerificationMachine {
             store,
             verifications: VerificationCache::new(),
+            pending_self: Default::default(),
             requests: Default::default(),
         };
 
         (machine, bob_store)
+    }
+
+    fn new_device_request(flow: &str) -> ToDeviceEvents {
+        let content = ToDeviceKeyVerificationRequestEventContent::new(
+            bob_device_id().to_owned(),
+            flow.into(),
+            vec![VerificationMethod::SasV1],
+            MilliSecondsSinceUnixEpoch::now(),
+        );
+        ToDeviceEvents::KeyVerificationRequest(ToDeviceEvent::new(alice_id().to_owned(), content))
+    }
+
+    async fn cache_new_device(machine: &VerificationMachine) {
+        let account = Account::with_device_id(alice_id(), bob_device_id());
+        let mut changes = Changes::default();
+        changes.devices.new.push(DeviceData::from_account(&account));
+        machine.store.inner.save_changes(changes).await.unwrap();
+    }
+
+    #[async_test]
+    async fn test_retry_self_request_once_after_device_is_cached() {
+        let (machine, _) = verification_machine().await;
+        let id = TransactionId::new();
+        machine.receive_any_event(&new_device_request(id.as_str())).await.unwrap();
+        assert!(machine.get_request(alice_id(), &id).is_none());
+        assert_eq!(machine.pending_self_device(&id).as_deref(), Some(bob_device_id()));
+
+        cache_new_device(&machine).await;
+        assert!(machine.retry_self_request(&id).await.unwrap());
+        assert!(!machine.retry_self_request(&id).await.unwrap());
+        let request = machine.get_request(alice_id(), &id).unwrap();
+        assert!(!request.is_cancelled());
+        assert!(!request.we_started());
+    }
+
+    #[async_test]
+    async fn test_retry_self_request_honours_cancel_during_key_query() {
+        let (machine, _) = verification_machine().await;
+        let id = TransactionId::new();
+        machine.receive_any_event(&new_device_request(id.as_str())).await.unwrap();
+        let cancel = ToDeviceKeyVerificationCancelEventContent::new(
+            id.clone(),
+            "Cancelled".to_owned(),
+            CancelCode::User,
+        );
+        machine
+            .receive_any_event(&ToDeviceEvents::KeyVerificationCancel(ToDeviceEvent::new(
+                alice_id().to_owned(),
+                cancel,
+            )))
+            .await
+            .unwrap();
+        cache_new_device(&machine).await;
+        assert!(!machine.retry_self_request(&id).await.unwrap());
+        assert!(machine.get_request(alice_id(), &id).is_none());
+    }
+
+    #[async_test]
+    async fn test_retry_self_request_rejects_expired_and_replaced_flows() {
+        let (machine, _) = verification_machine().await;
+        let first = TransactionId::new();
+        let next = TransactionId::new();
+        machine.receive_any_event(&new_device_request(first.as_str())).await.unwrap();
+        machine.receive_any_event(&new_device_request(next.as_str())).await.unwrap();
+        cache_new_device(&machine).await;
+        assert!(!machine.retry_self_request(&first).await.unwrap());
+        machine.pending_self.write().as_mut().unwrap().timestamp =
+            MilliSecondsSinceUnixEpoch(1u32.into());
+        assert!(!machine.retry_self_request(&next).await.unwrap());
+        machine.garbage_collect();
+        assert!(machine.pending_self.read().is_none());
+        assert!(machine.get_requests(alice_id()).is_empty());
     }
 
     async fn setup_verification_machine() -> (VerificationMachine, Sas) {

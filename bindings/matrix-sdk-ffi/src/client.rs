@@ -528,7 +528,45 @@ impl Client {
         // dropped.
         let controller = Arc::downgrade(&session_verification_controller);
         sdk_client.add_event_handler(
-            move |event: ToDeviceKeyVerificationRequestEvent| async move {
+            move |event: ToDeviceKeyVerificationRequestEvent, client: MatrixClient| async move {
+                let flow_id = &event.content.transaction_id;
+                if client.user_id() == Some(&event.sender)
+                    && client
+                        .encryption()
+                        .get_verification_request(&event.sender, flow_id)
+                        .await
+                        .is_none()
+                {
+                    // Never block the sync loop on a network request. In particular,
+                    // it must be able to process cancellation while keys are loading.
+                    get_runtime_handle().spawn(async move {
+                        let encryption = client.encryption();
+                        let recovery =
+                            encryption.recover_self_verification(&event.content.transaction_id);
+                        match tokio::time::timeout(Duration::from_secs(15), recovery).await {
+                            Ok(Ok(true)) => {}
+                            Ok(Ok(false)) => return,
+                            Ok(Err(e)) => {
+                                warn!("Failed to refresh self-verification device: {e}");
+                                return;
+                            }
+                            Err(_) => {
+                                warn!("Timed out refreshing self-verification device");
+                                return;
+                            }
+                        }
+                        let Some(controller) = controller.upgrade() else { return };
+                        if let Some(controller) = &*controller.read().await {
+                            controller
+                                .process_incoming_verification_request(
+                                    &event.sender,
+                                    event.content.transaction_id,
+                                )
+                                .await;
+                        }
+                    });
+                    return;
+                }
                 let Some(controller) = controller.upgrade() else { return };
 
                 if let Some(session_verification_controller) = &*controller.read().await {

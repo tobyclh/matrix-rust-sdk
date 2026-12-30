@@ -341,6 +341,10 @@ impl SessionVerificationController {
             return;
         };
 
+        // The request can be cancelled while the profile is fetched.
+        if !matches!(request.state(), VerificationRequestState::Requested { .. }) {
+            return;
+        }
         if let Some(delegate) = Self::current_delegate(&self.delegate) {
             delegate.did_receive_verification_request(SessionVerificationRequestDetails {
                 sender_profile,

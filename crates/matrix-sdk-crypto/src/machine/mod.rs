@@ -1597,6 +1597,19 @@ impl OlmMachine {
         self.inner.verification_machine.get_request(user_id, flow_id)
     }
 
+    /// Which new device is awaiting a key query for this self-verification?
+    pub fn pending_self_verification_device(
+        &self,
+        flow_id: &TransactionId,
+    ) -> Option<OwnedDeviceId> {
+        self.inner.verification_machine.pending_self_device(flow_id)
+    }
+
+    /// Resume a deferred self-verification once, using only device data from the store.
+    pub async fn retry_self_verification(&self, flow_id: &TransactionId) -> StoreResult<bool> {
+        self.inner.verification_machine.retry_self_request(flow_id).await
+    }
+
     /// Get all the verification requests of a given user.
     pub fn get_verification_requests(&self, user_id: &UserId) -> Vec<VerificationRequest> {
         self.inner.verification_machine.get_requests(user_id)

@@ -1301,6 +1301,22 @@ impl Encryption {
         })
     }
 
+    /// Resolve an incoming self-verification that arrived before the device list.
+    /// Returns true only to the caller that resumed the original request.
+    pub async fn recover_self_verification(&self, flow_id: &TransactionId) -> Result<bool> {
+        let machine = self.client.olm_machine().await;
+        let Some(olm) = machine.as_ref().cloned() else { return Ok(false) };
+        drop(machine);
+        let Some(device_id) = olm.pending_self_verification_device(flow_id) else {
+            return Ok(false);
+        };
+        // Normal sync might already have caught up by the time the handler runs.
+        if olm.get_device(olm.user_id(), &device_id, None).await?.is_none() {
+            self.request_user_identity(olm.user_id()).await?;
+        }
+        Ok(olm.retry_self_verification(flow_id).await?)
+    }
+
     /// Get a `VerificationRequest` object for the given user with the given
     /// flow id.
     pub async fn get_verification_request(
